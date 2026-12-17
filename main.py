@@ -95,6 +95,11 @@ positions = {}      # mint -> dict(entry, peak, open_slot, family)
 pending_side = {}   # mint -> "buy"/"sell" awaiting a fill
 order_family = {}   # client_id -> (mint, family)
 traded_mints = set()  # mints with a filled buy of at least 0.01 SOL
+# Our own footprint on each curve, in lamports of quote. The harness sizes
+# the 1% buy cap off reserves including our earlier trades, so after we
+# sell out of a coin the effective reserve is lower than the raw event
+# reserve; sizing off the raw number gets re-entries rejected.
+own_offset_q = {}
 first_slot = None
 
 
@@ -142,6 +147,9 @@ def on_batch(state, batch):
         if pending_side.get(mint) is not None:
             del pending_side[mint]
         if fill["status"] == "filled" and fill["side"] == "buy":
+            # quote paid includes ~1.25% curve fees; the rest entered reserves
+            own_offset_q[mint] = own_offset_q.get(mint, 0.0) \
+                + int(fill["quote_lamports"]) / 1.0125
             if int(fill["quote_lamports"]) >= SOL // 100:
                 traded_mints.add(mint)
             price = curve_price(state.curves.get(mint))
@@ -153,6 +161,9 @@ def on_batch(state, batch):
                     "open_slot": slot, "family": family,
                 }
         elif fill["status"] == "filled" and fill["side"] == "sell":
+            # proceeds are net of ~1.25% fees; the gross left the reserves
+            own_offset_q[mint] = own_offset_q.get(mint, 0.0) \
+                - int(fill["quote_lamports"]) / 0.9875
             positions.pop(mint, None)
 
     # Fold events into per-coin history, in the order the batch carries them.
@@ -272,7 +283,8 @@ def on_batch(state, batch):
                     ticket = FILL_TICKET
         if family is None:
             continue
-        cap = state.max_buy_lamports(mint)
+        effective_real = curve.real_quote_reserves + own_offset_q.get(mint, 0.0)
+        cap = int(effective_real * 0.01 * 0.98)  # 1% cap, small safety margin
         amount = min(int(ticket * SOL), cap)
         if amount < int(MIN_TICKET * SOL):
             continue
